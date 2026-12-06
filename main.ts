@@ -445,10 +445,12 @@ const twistConj = new Uint16Array(N_TWIST * 16);
 const fsClassSym = new Int32Array(N_FS);
 let prunFST = new Uint8Array(0);
 
-// L1-cached 1D Phase 1 distance tables for pre-filtering prunFST lookups
+// L1-cached 1D + L2/L3-cached 2D Phase 1 distance tables for pre-filtering prunFST lookups
 const distTwist = new Uint8Array(N_TWIST);
 const distFlip = new Uint8Array(N_FLIP);
 const distSlice = new Uint8Array(N_SLICE);
+const prunSliceTwist = new Uint8Array(N_SLICE * N_TWIST);
+const prunSliceFlip = new Uint8Array(N_FS);
 
 // Phase 2 pruning tables
 const prunSliceCp = new Uint8Array(N_CP * N_SP);
@@ -628,13 +630,68 @@ function initTables(): void {
     }
   }
 
+  // Build 2D L2/L3-cached prunSliceTwist (1.08 MB) and prunSliceFlip (1.01 MB)
+  {
+    const q2 = new Int32Array(N_SLICE * N_TWIST);
+    prunSliceTwist.fill(255);
+    prunSliceTwist[0] = 0;
+    let h = 0;
+    let t = 0;
+    q2[t++] = 0;
+    while (h < t) {
+      const cur = q2[h++];
+      const d = prunSliceTwist[cur] + 1;
+      const sl = (cur / N_TWIST) | 0;
+      const tw = cur - sl * N_TWIST;
+      const sOff = sl * 18;
+      const tOff = tw * 18;
+      for (let m = 0; m < 18; m++) {
+        const nxt = moveSlice[sOff + m] * N_TWIST + moveTwist[tOff + m];
+        if (prunSliceTwist[nxt] === 255) {
+          prunSliceTwist[nxt] = d;
+          q2[t++] = nxt;
+        }
+      }
+    }
+
+    prunSliceFlip.fill(255);
+    prunSliceFlip[0] = 0;
+    h = 0;
+    t = 0;
+    q2[t++] = 0;
+    while (h < t) {
+      const cur = q2[h++];
+      const d = prunSliceFlip[cur] + 1;
+      const sOff = (cur >> 11) * 18;
+      const fOff = (cur & 2047) * 18;
+      for (let m = 0; m < 18; m++) {
+        const nxt = (moveSlice[sOff + m] << 11) | moveFlip[fOff + m];
+        if (prunSliceFlip[nxt] === 255) {
+          prunSliceFlip[nxt] = d;
+          q2[t++] = nxt;
+        }
+      }
+    }
+  }
+
+  // Precompute fsMove for fast sequential prunFST BFS
+  const fsMove = new Int32Array(nFsClass * 18);
+  for (let fc = 0; fc < nFsClass; fc++) {
+    const sOff = fsRepSlice[fc] * 18;
+    const fOff = fsRepFlip[fc] * 18;
+    const dst = fc * 18;
+    for (let m = 0; m < 18; m++) {
+      fsMove[dst + m] = fsClassSym[(moveSlice[sOff + m] << 11) | moveFlip[fOff + m]];
+    }
+  }
+
   // Build Depth-8 exact FlipSliceTwist pruning table (4-bit packed: 70.5 MB)
   // Default value 9 means "distance >= 9"; distances 0..8 are 100% exact!
   const totalFST = nFsClass * N_TWIST;
   prunFST = new Uint8Array((totalFST + 1) >> 1);
   prunFST.fill(0x99);
 
-  // Queue holds depths 0..7 (~851,310 states)
+  // Queue holds depths 0..7 (~851,310 states), packed as (fc << 12) | tw
   const queue = new Int32Array(900_000);
   let qHead = 0;
   let qTail = 0;
@@ -647,13 +704,12 @@ function initTables(): void {
     const levelEnd = qTail;
     while (qHead < levelEnd) {
       const cur = queue[qHead++];
-      const fc = (cur / N_TWIST) | 0;
-      const tw = cur - fc * N_TWIST;
-      const sOff = fsRepSlice[fc] * 18;
-      const fOff = fsRepFlip[fc] * 18;
+      const fc = cur >> 12;
+      const tw = cur & 4095;
+      const fsOff = fc * 18;
       const tOff = tw * 18;
       for (let m = 0; m < 18; m++) {
-        const cs = fsClassSym[(moveSlice[sOff + m] << 11) | moveFlip[fOff + m]];
+        const cs = fsMove[fsOff + m];
         const nfc = cs >> 4;
         const ntw = twistConj[(moveTwist[tOff + m] << 4) | (cs & 15)];
         const nIdx = nfc * N_TWIST + ntw;
@@ -662,7 +718,7 @@ function initTables(): void {
         if (val === 9) {
           if (nIdx & 1) prunFST[b] = (prunFST[b] & 0x0f) | (nextD << 4);
           else prunFST[b] = (prunFST[b] & 0xf0) | nextD;
-          if (pushNext) queue[qTail++] = nIdx;
+          if (pushNext) queue[qTail++] = (nfc << 12) | ntw;
           let stab = fsSelfSym[nfc];
           if (stab > 1) {
             stab &= ~1;
@@ -671,13 +727,14 @@ function initTables(): void {
             while (stab !== 0) {
               const s2 = 31 - Math.clz32(stab & -stab);
               stab &= stab - 1;
-              const nIdx2 = nfcBase + twistConj[ntwBase | s2];
+              const ntw2 = twistConj[ntwBase | s2];
+              const nIdx2 = nfcBase + ntw2;
               const b2 = nIdx2 >> 1;
               const v2 = (nIdx2 & 1) ? (prunFST[b2] >> 4) : (prunFST[b2] & 15);
               if (v2 === 9) {
                 if (nIdx2 & 1) prunFST[b2] = (prunFST[b2] & 0x0f) | (nextD << 4);
                 else prunFST[b2] = (prunFST[b2] & 0xf0) | nextD;
-                if (pushNext) queue[qTail++] = nIdx2;
+                if (pushNext) queue[qTail++] = (nfc << 12) | ntw2;
               }
             }
           }
@@ -929,7 +986,7 @@ function searchPhase2(
 }
 
 function tryPhase2(v: ViewState, d1: number, lastFace: number): void {
-  const p2Cap = gBestMoves === null ? 12 : 10;
+  const p2Cap = gBestMoves === null ? 13 : 12;
   let maxD2 = gBestLen - 1 - d1;
   if (maxD2 > p2Cap) maxD2 = p2Cap;
   if (maxD2 < 0) return;
@@ -1065,16 +1122,39 @@ function searchPhase1(
     return;
   }
 
+  if (rem1 === 8) {
+    for (let i = 0; i < valid.length; i++) {
+      const m = valid[i];
+      const nTwist = moveTwist[tOff + m];
+      const nFlip = moveFlip[fOff + m];
+      const nSlice = moveSlice[sOff + m];
+      const cs = fsClassSym[(nSlice << 11) | nFlip];
+      const idx = (cs >> 4) * N_TWIST + twistConj[(nTwist << 4) | (cs & 15)];
+      const h = (idx & 1) ? (prunFST[idx >> 1] >> 4) : (prunFST[idx >> 1] & 15);
+      if (h > 8 || h === 0) continue;
+
+      p1Moves[depth] = m;
+      if (v.syncedCp > depth) v.syncedCp = depth;
+      if (v.syncedEp > depth) v.syncedEp = depth;
+      searchPhase1(v, nTwist, nFlip, nSlice, 8, depth + 1, (m / 3) | 0);
+      if (gNodes >= gViewLimit || gBestLen <= gTargetLen) return;
+    }
+    return;
+  }
+
   for (let i = 0; i < valid.length; i++) {
     const m = valid[i];
     const nTwist = moveTwist[tOff + m];
     if (distTwist[nTwist] > rem1) continue;
-    const nFlip = moveFlip[fOff + m];
-    if (distFlip[nFlip] > rem1) continue;
     const nSlice = moveSlice[sOff + m];
     if (distSlice[nSlice] > rem1) continue;
+    if (prunSliceTwist[nSlice * N_TWIST + nTwist] > rem1) continue;
+    const nFlip = moveFlip[fOff + m];
+    if (distFlip[nFlip] > rem1) continue;
+    const sfIdx = (nSlice << 11) | nFlip;
+    if (prunSliceFlip[sfIdx] > rem1) continue;
 
-    const cs = fsClassSym[(nSlice << 11) | nFlip];
+    const cs = fsClassSym[sfIdx];
     const idx = (cs >> 4) * N_TWIST + twistConj[(nTwist << 4) | (cs & 15)];
     const h = (idx & 1) ? (prunFST[idx >> 1] >> 4) : (prunFST[idx >> 1] & 15);
     if (h > rem1 || h === 0) continue;
@@ -1149,7 +1229,7 @@ function solveCube(cube: Cubie, nodeBudget: number, targetLen: number): number[]
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-const NODE_BUDGET_PER_CUBE = 1_600_000;
+const NODE_BUDGET_PER_CUBE = 2_500_000;
 const TARGET_LEN = 14;
 
 initTables();
