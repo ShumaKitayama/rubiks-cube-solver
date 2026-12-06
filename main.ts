@@ -912,17 +912,56 @@ function mapViewMovesToOriginal(moves: number[], axis: number, isInv: boolean): 
   return out;
 }
 
+const NON_G1_MOVES = [3, 5, 6, 8, 12, 14, 15, 17];
+
+function simplifyMoves(moves: number[]): number[] {
+  const out: number[] = [];
+  for (let i = 0; i < moves.length; i++) {
+    let m = moves[i];
+    if (out.length > 0) {
+      const prev = out[out.length - 1];
+      if (((prev / 3) | 0) === ((m / 3) | 0)) {
+        const sum = ((prev % 3) + 1 + (m % 3) + 1) % 4;
+        out.pop();
+        if (sum > 0) out.push(((m / 3) | 0) * 3 + (sum - 1));
+        continue;
+      }
+      if (out.length > 1) {
+        const prev2 = out[out.length - 2];
+        const fPrev = (prev / 3) | 0;
+        const fCur = (m / 3) | 0;
+        if (((prev2 / 3) | 0) === fCur && (fPrev % 3) === (fCur % 3)) {
+          const sum = ((prev2 % 3) + 1 + (m % 3) + 1) % 4;
+          out.pop();
+          out.pop();
+          if (sum > 0) out.push(fCur * 3 + (sum - 1));
+          out.push(prev);
+          continue;
+        }
+      }
+    }
+    out.push(m);
+  }
+  return out;
+}
+
 interface ViewState {
   axis: number;
   isInv: boolean;
+  postMove: number;
+  extraLen: number;
   twist: number;
   flip: number;
   slice: number;
-  cpStack: Int32Array;
-  epStack: Uint8Array[];
-  syncedCp: number;
-  syncedEp: number;
+  cp0: number;
+  ep0: Uint8Array;
 }
+
+const gCpStack = new Int32Array(25);
+const gEpStack: Uint8Array[] = [];
+for (let d = 0; d <= 24; d++) gEpStack.push(new Uint8Array(12));
+let gSyncedCp = 0;
+let gSyncedEp = 0;
 
 const p1Moves = new Int32Array(25);
 const p2Moves = new Int32Array(25);
@@ -932,6 +971,7 @@ let gTargetLen = 14;
 let gNodes = 0;
 let gViewLimit = 0;
 let gLeafP2Limit = 0;
+let gLastCompletedD1 = -1;
 
 function getFST(slice: number, flip: number, twist: number): number {
   const cs = fsClassSym[(slice << 11) | flip];
@@ -987,32 +1027,32 @@ function searchPhase2(
 
 function tryPhase2(v: ViewState, d1: number, lastFace: number): void {
   const p2Cap = gBestMoves === null ? 13 : 12;
-  let maxD2 = gBestLen - 1 - d1;
+  let maxD2 = gBestLen - 1 - d1 - v.extraLen;
   if (maxD2 > p2Cap) maxD2 = p2Cap;
   if (maxD2 < 0) return;
 
-  let cp = v.cpStack[v.syncedCp];
-  for (let k = v.syncedCp; k < d1; k++) {
+  let cp = gCpStack[gSyncedCp];
+  for (let k = gSyncedCp; k < d1; k++) {
     cp = moveCp18[cp * 18 + p1Moves[k]];
-    v.cpStack[k + 1] = cp;
+    gCpStack[k + 1] = cp;
   }
-  v.syncedCp = d1;
+  gSyncedCp = d1;
 
   if (prunCp[cp] > maxD2) return;
 
-  for (let k = v.syncedEp; k < d1; k++) {
+  for (let k = gSyncedEp; k < d1; k++) {
     const mc = MOVE_CUBIES[p1Moves[k]];
-    const prevEp = v.epStack[k];
-    const nextEp = v.epStack[k + 1];
+    const prevEp = gEpStack[k];
+    const nextEp = gEpStack[k + 1];
     for (let i = 0; i < 12; i++) nextEp[i] = prevEp[mc.ep[i]];
   }
-  v.syncedEp = d1;
+  gSyncedEp = d1;
 
-  const sp = getSlicePerm(v.epStack[d1]);
+  const sp = getSlicePerm(gEpStack[d1]);
   const hCp = prunSliceCp[cp * N_SP + sp];
   if (hCp > maxD2) return;
 
-  const udEp = getPerm8(v.epStack[d1]);
+  const udEp = getPerm8(gEpStack[d1]);
   const hEp = prunSliceUdEp[udEp * N_SP + sp];
   const minD2 = hCp > hEp ? hCp : hEp;
   if (minD2 > maxD2) return;
@@ -1021,13 +1061,17 @@ function tryPhase2(v: ViewState, d1: number, lastFace: number): void {
   gLeafP2Limit = gNodes + perLeafCap < gViewLimit ? gNodes + perLeafCap : gViewLimit;
 
   for (let d2 = minD2; d2 <= maxD2; d2++) {
-    if (d1 + d2 >= gBestLen) break;
+    if (d1 + d2 + v.extraLen >= gBestLen) break;
     if (searchPhase2(cp, udEp, sp, d2, 0, lastFace, true)) {
       const combined: number[] = [];
       for (let i = 0; i < d1; i++) combined.push(p1Moves[i]);
       for (let i = 0; i < d2; i++) combined.push(p2Moves[i]);
-      gBestMoves = mapViewMovesToOriginal(combined, v.axis, v.isInv);
-      gBestLen = combined.length;
+      if (v.postMove >= 0) combined.push(v.postMove);
+      const mapped = simplifyMoves(mapViewMovesToOriginal(combined, v.axis, v.isInv));
+      if (mapped.length < gBestLen) {
+        gBestMoves = mapped;
+        gBestLen = mapped.length;
+      }
       return;
     }
     if (gNodes >= gLeafP2Limit) return;
@@ -1059,8 +1103,8 @@ function searchPhase1(
       const m = 31 - Math.clz32(mask & -mask);
       mask &= mask - 1;
       p1Moves[depth] = m;
-      if (v.syncedCp > depth) v.syncedCp = depth;
-      if (v.syncedEp > depth) v.syncedEp = depth;
+      if (gSyncedCp > depth) gSyncedCp = depth;
+      if (gSyncedEp > depth) gSyncedEp = depth;
       tryPhase2(v, depth + 1, (m / 3) | 0);
       if (gNodes >= gViewLimit || gBestLen <= gTargetLen) return;
     }
@@ -1088,14 +1132,14 @@ function searchPhase1(
       if (mask === 0) continue;
       if (nTwist === 0 && nFlip === 0 && nSlice === 0) continue;
       p1Moves[depth] = m;
-      if (v.syncedCp > depth) v.syncedCp = depth;
-      if (v.syncedEp > depth) v.syncedEp = depth;
+      if (gSyncedCp > depth) gSyncedCp = depth;
+      if (gSyncedEp > depth) gSyncedEp = depth;
       while (mask !== 0) {
         const m2 = 31 - Math.clz32(mask & -mask);
         mask &= mask - 1;
         p1Moves[depth + 1] = m2;
-        if (v.syncedCp > depth + 1) v.syncedCp = depth + 1;
-        if (v.syncedEp > depth + 1) v.syncedEp = depth + 1;
+        if (gSyncedCp > depth + 1) gSyncedCp = depth + 1;
+        if (gSyncedEp > depth + 1) gSyncedEp = depth + 1;
         tryPhase2(v, depth + 2, (m2 / 3) | 0);
         if (gNodes >= gViewLimit || gBestLen <= gTargetLen) return;
       }
@@ -1114,8 +1158,8 @@ function searchPhase1(
       const nSlice = moveSlice[sOff + m];
       if (nTwist === 0 && nFlip === 0 && nSlice === 0) continue;
       p1Moves[depth] = m;
-      if (v.syncedCp > depth) v.syncedCp = depth;
-      if (v.syncedEp > depth) v.syncedEp = depth;
+      if (gSyncedCp > depth) gSyncedCp = depth;
+      if (gSyncedEp > depth) gSyncedEp = depth;
       searchPhase1(v, nTwist, nFlip, nSlice, rem1, depth + 1, (m / 3) | 0);
       if (gNodes >= gViewLimit || gBestLen <= gTargetLen) return;
     }
@@ -1134,8 +1178,8 @@ function searchPhase1(
       if (h > 8 || h === 0) continue;
 
       p1Moves[depth] = m;
-      if (v.syncedCp > depth) v.syncedCp = depth;
-      if (v.syncedEp > depth) v.syncedEp = depth;
+      if (gSyncedCp > depth) gSyncedCp = depth;
+      if (gSyncedEp > depth) gSyncedEp = depth;
       searchPhase1(v, nTwist, nFlip, nSlice, 8, depth + 1, (m / 3) | 0);
       if (gNodes >= gViewLimit || gBestLen <= gTargetLen) return;
     }
@@ -1160,66 +1204,65 @@ function searchPhase1(
     if (h > rem1 || h === 0) continue;
 
     p1Moves[depth] = m;
-    if (v.syncedCp > depth) v.syncedCp = depth;
-    if (v.syncedEp > depth) v.syncedEp = depth;
+    if (gSyncedCp > depth) gSyncedCp = depth;
+    if (gSyncedEp > depth) gSyncedEp = depth;
     searchPhase1(v, nTwist, nFlip, nSlice, rem1, depth + 1, (m / 3) | 0);
     if (gNodes >= gViewLimit || gBestLen <= gTargetLen) return;
   }
 }
 
-function solveCube(cube: Cubie, nodeBudget: number, targetLen: number): number[] {
-  if (isSolvedCubie(cube)) return [];
+function makeView(conj: Cubie, axis: number, isInv: boolean, postMove: number): ViewState {
+  const ep0 = new Uint8Array(12);
+  ep0.set(conj.ep);
+  return {
+    axis,
+    isInv,
+    postMove,
+    extraLen: postMove >= 0 ? 1 : 0,
+    twist: getTwist(conj.co),
+    flip: getFlip(conj.eo),
+    slice: getSlice(conj.ep),
+    cp0: getPerm8(conj.cp),
+    ep0,
+  };
+}
 
-  const invCube = invertCubie(cube);
-  const views: ViewState[] = [];
-  for (let axis = 0; axis < 3; axis++) {
-    for (let inv = 0; inv < 2; inv++) {
-      const base = inv === 0 ? cube : invCube;
-      const conj = multiplyCubie(AXIS_SYM_INV[axis], multiplyCubie(base, AXIS_SYM[axis]));
-      const cpStack = new Int32Array(21);
-      const epStack: Uint8Array[] = [];
-      for (let d = 0; d <= 20; d++) {
-        epStack.push(new Uint8Array(12));
-      }
-      cpStack[0] = getPerm8(conj.cp);
-      epStack[0].set(conj.ep);
-      views.push({
-        axis,
-        isInv: inv === 1,
-        twist: getTwist(conj.co),
-        flip: getFlip(conj.eo),
-        slice: getSlice(conj.ep),
-        cpStack,
-        epStack,
-        syncedCp: 0,
-        syncedEp: 0,
-      });
-    }
-  }
-
-  gBestMoves = null;
-  gBestLen = 30;
-  gTargetLen = targetLen;
+function runViewSet(views: ViewState[], budget: number, targetLen: number, startD1: number): number {
   gNodes = 0;
-
-  for (let d1 = 0; d1 < gBestLen && gNodes < nodeBudget && gBestLen > targetLen; d1++) {
+  gTargetLen = targetLen;
+  gLastCompletedD1 = startD1 - 1;
+  for (let d1 = startD1; d1 < gBestLen && gNodes < budget && gBestLen > targetLen; d1++) {
     for (let vi = 0; vi < views.length; vi++) {
       const v = views[vi];
+      if (d1 + v.extraLen >= gBestLen) continue;
       const h1 = getFST(v.slice, v.flip, v.twist);
       if (h1 > d1) continue;
       if (d1 > 0 && h1 === 0) continue;
       const remViews = views.length - vi;
-      const fairSlice = Math.ceil((nodeBudget - gNodes) / remViews);
+      const fairSlice = Math.ceil((budget - gNodes) / remViews);
       gViewLimit = gNodes + fairSlice;
-      if (gViewLimit > nodeBudget) gViewLimit = nodeBudget;
-      v.syncedCp = 0;
-      v.syncedEp = 0;
+      if (gViewLimit > budget) gViewLimit = budget;
+      gCpStack[0] = v.cp0;
+      gEpStack[0].set(v.ep0);
+      gSyncedCp = 0;
+      gSyncedEp = 0;
       searchPhase1(v, v.twist, v.flip, v.slice, d1, 0, 6);
-      if (gNodes >= nodeBudget || gBestLen <= targetLen) break;
+      if (gNodes >= budget || gBestLen <= targetLen) break;
     }
+    if (gNodes < budget && gBestLen > targetLen) gLastCompletedD1 = d1;
   }
+  return gNodes;
+}
 
-  return gBestMoves ?? [];
+interface CubeJob {
+  id: string;
+  baseConjs: Cubie[];
+  baseViews: ViewState[];
+  bestMoves: number[];
+  bestLen: number;
+  nodesUsed: number;
+  baseNextD1: number;
+  stage: number;
 }
 
 // -----------------------------------------------------------------------------
@@ -1229,16 +1272,108 @@ function solveCube(cube: Cubie, nodeBudget: number, targetLen: number): number[]
 const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
-const NODE_BUDGET_PER_CUBE = 2_500_000;
+const AVG_BUDGET_PER_CUBE = 2_500_000;
+const BASE_BUDGET = 1_500_000;
+const EARLY_STOP_LEN = 17;
+const SHIFT1_BUDGET = 1_500_000;
+const DEEP_BASE_BUDGET = 2_000_000;
 const TARGET_LEN = 14;
 
 initTables();
 
 const ids = readdirSync(INPUT_DIR).sort();
+const totalBudget = AVG_BUDGET_PER_CUBE * ids.length;
+let totalUsed = 0;
+
+const jobs: CubeJob[] = [];
 for (const id of ids) {
   const facelets = readFileSync(join(INPUT_DIR, id, 'cube.txt'), 'utf8').trim();
   const cube = parseFacelets(facelets);
-  const moves = solveCube(cube, NODE_BUDGET_PER_CUBE, TARGET_LEN);
-  mkdirSync(join(OUTPUT_DIR, id), { recursive: true });
-  writeFileSync(join(OUTPUT_DIR, id, 'solution.txt'), moves.map((m) => MOVE_NAMES[m]).join(' ') + '\n');
+  if (isSolvedCubie(cube)) {
+    jobs.push({ id, baseConjs: [], baseViews: [], bestMoves: [], bestLen: 0, nodesUsed: 0, baseNextD1: 99, stage: 99 });
+    continue;
+  }
+  const invCube = invertCubie(cube);
+  const baseConjs: Cubie[] = [];
+  const baseViews: ViewState[] = [];
+  for (let axis = 0; axis < 3; axis++) {
+    for (let inv = 0; inv < 2; inv++) {
+      const base = inv === 0 ? cube : invCube;
+      const conj = multiplyCubie(AXIS_SYM_INV[axis], multiplyCubie(base, AXIS_SYM[axis]));
+      baseConjs.push(conj);
+      baseViews.push(makeView(conj, axis, inv === 1, -1));
+    }
+  }
+  gBestMoves = null;
+  gBestLen = 30;
+  const used = runViewSet(baseViews, BASE_BUDGET, EARLY_STOP_LEN, 0);
+  totalUsed += used;
+  jobs.push({
+    id,
+    baseConjs,
+    baseViews,
+    bestMoves: gBestMoves ?? [],
+    bestLen: gBestLen,
+    nodesUsed: used,
+    baseNextD1: gLastCompletedD1 + 1,
+    stage: 0,
+  });
+}
+
+// Pass 2: Deterministically allocate remaining budget to longest-solution cubes
+while (totalUsed < totalBudget) {
+  let pick = -1;
+  for (let i = 0; i < jobs.length; i++) {
+    const j = jobs[i];
+    if (j.stage >= 2 || j.bestLen <= TARGET_LEN) continue;
+    if (
+      pick === -1 ||
+      j.bestLen > jobs[pick].bestLen ||
+      (j.bestLen === jobs[pick].bestLen && j.stage < jobs[pick].stage) ||
+      (j.bestLen === jobs[pick].bestLen && j.stage === jobs[pick].stage && j.nodesUsed < jobs[pick].nodesUsed)
+    ) {
+      pick = i;
+    }
+  }
+  if (pick === -1) break;
+  const job = jobs[pick];
+  const rem = totalBudget - totalUsed;
+  gBestMoves = job.bestMoves;
+  gBestLen = job.bestLen;
+
+  if (job.stage === 0) {
+    // 48 1-move shifted views (m * conj for 8 non-G1 moves m per base view)
+    const shiftedViews: ViewState[] = [];
+    for (let b = 0; b < 6; b++) {
+      const axis = b >> 1;
+      const isInv = (b & 1) === 1;
+      const conj = job.baseConjs[b];
+      for (let mi = 0; mi < NON_G1_MOVES.length; mi++) {
+        const m = NON_G1_MOVES[mi];
+        shiftedViews.push(makeView(multiplyCubie(MOVE_CUBIES[m], conj), axis, isInv, m));
+      }
+    }
+    const b = rem < SHIFT1_BUDGET ? rem : SHIFT1_BUDGET;
+    const used = runViewSet(shiftedViews, b, TARGET_LEN, 0);
+    totalUsed += used;
+    job.nodesUsed += used;
+    job.bestMoves = gBestMoves ?? job.bestMoves;
+    job.bestLen = gBestLen;
+    job.stage = 1;
+  } else {
+    // Deeper base views continuing from next uncompleted Phase 1 depth
+    const b = rem < DEEP_BASE_BUDGET ? rem : DEEP_BASE_BUDGET;
+    const used = runViewSet(job.baseViews, b, TARGET_LEN, job.baseNextD1);
+    job.baseNextD1 = gLastCompletedD1 + 1;
+    totalUsed += used;
+    job.nodesUsed += used;
+    job.bestMoves = gBestMoves ?? job.bestMoves;
+    job.bestLen = gBestLen;
+    job.stage = 2;
+  }
+}
+
+for (const job of jobs) {
+  mkdirSync(join(OUTPUT_DIR, job.id), { recursive: true });
+  writeFileSync(join(OUTPUT_DIR, job.id, 'solution.txt'), job.bestMoves.map((m) => MOVE_NAMES[m]).join(' ') + '\n');
 }
