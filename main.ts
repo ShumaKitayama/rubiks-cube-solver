@@ -971,7 +971,8 @@ let gTargetLen = 14;
 let gNodes = 0;
 let gViewLimit = 0;
 let gLeafP2Limit = 0;
-let gLastCompletedD1 = -1;
+let gNextD1 = 0;
+let gNextVi = 0;
 
 function getFST(slice: number, flip: number, twist: number): number {
   const cs = fsClassSym[(slice << 11) | flip];
@@ -1186,6 +1187,30 @@ function searchPhase1(
     return;
   }
 
+  if (rem1 >= 6) {
+    for (let i = 0; i < valid.length; i++) {
+      const m = valid[i];
+      const nTwist = moveTwist[tOff + m];
+      const nSlice = moveSlice[sOff + m];
+      if (prunSliceTwist[nSlice * N_TWIST + nTwist] > rem1) continue;
+      const nFlip = moveFlip[fOff + m];
+      const sfIdx = (nSlice << 11) | nFlip;
+      if (prunSliceFlip[sfIdx] > rem1) continue;
+
+      const cs = fsClassSym[sfIdx];
+      const idx = (cs >> 4) * N_TWIST + twistConj[(nTwist << 4) | (cs & 15)];
+      const h = (idx & 1) ? (prunFST[idx >> 1] >> 4) : (prunFST[idx >> 1] & 15);
+      if (h > rem1 || h === 0) continue;
+
+      p1Moves[depth] = m;
+      if (gSyncedCp > depth) gSyncedCp = depth;
+      if (gSyncedEp > depth) gSyncedEp = depth;
+      searchPhase1(v, nTwist, nFlip, nSlice, rem1, depth + 1, (m / 3) | 0);
+      if (gNodes >= gViewLimit || gBestLen <= gTargetLen) return;
+    }
+    return;
+  }
+
   for (let i = 0; i < valid.length; i++) {
     const m = valid[i];
     const nTwist = moveTwist[tOff + m];
@@ -1227,17 +1252,33 @@ function makeView(conj: Cubie, axis: number, isInv: boolean, postMove: number): 
   };
 }
 
-function runViewSet(views: ViewState[], budget: number, targetLen: number, startD1: number): number {
+function runViewSet(
+  views: ViewState[],
+  budget: number,
+  targetLen: number,
+  startD1: number,
+  maxD1 = 20,
+  startVi = 0,
+): number {
   gNodes = 0;
   gTargetLen = targetLen;
-  gLastCompletedD1 = startD1 - 1;
-  for (let d1 = startD1; d1 < gBestLen && gNodes < budget && gBestLen > targetLen; d1++) {
-    for (let vi = 0; vi < views.length; vi++) {
+  gNextD1 = startD1;
+  gNextVi = startVi;
+  let vi0 = startVi;
+  for (let d1 = startD1; d1 <= maxD1 && d1 < gBestLen && gNodes < budget && gBestLen > targetLen; d1++) {
+    for (let vi = vi0; vi < views.length; vi++) {
       const v = views[vi];
-      if (d1 + v.extraLen >= gBestLen) continue;
+      if (d1 + v.extraLen >= gBestLen) {
+        gNextD1 = d1;
+        gNextVi = vi + 1;
+        continue;
+      }
       const h1 = getFST(v.slice, v.flip, v.twist);
-      if (h1 > d1) continue;
-      if (d1 > 0 && h1 === 0) continue;
+      if (h1 > d1 || (d1 > 0 && h1 === 0)) {
+        gNextD1 = d1;
+        gNextVi = vi + 1;
+        continue;
+      }
       const remViews = views.length - vi;
       const fairSlice = Math.ceil((budget - gNodes) / remViews);
       gViewLimit = gNodes + fairSlice;
@@ -1247,9 +1288,17 @@ function runViewSet(views: ViewState[], budget: number, targetLen: number, start
       gSyncedCp = 0;
       gSyncedEp = 0;
       searchPhase1(v, v.twist, v.flip, v.slice, d1, 0, 6);
-      if (gNodes >= budget || gBestLen <= targetLen) break;
+      if (gNodes >= budget || gBestLen <= targetLen) {
+        gNextD1 = d1;
+        gNextVi = vi;
+        return gNodes;
+      }
+      gNextD1 = d1;
+      gNextVi = vi + 1;
     }
-    if (gNodes < budget && gBestLen > targetLen) gLastCompletedD1 = d1;
+    vi0 = 0;
+    gNextD1 = d1 + 1;
+    gNextVi = 0;
   }
   return gNodes;
 }
@@ -1262,7 +1311,7 @@ interface CubeJob {
   bestLen: number;
   nodesUsed: number;
   baseNextD1: number;
-  stage: number;
+  baseNextVi: number;
 }
 
 // -----------------------------------------------------------------------------
@@ -1273,10 +1322,10 @@ const INPUT_DIR = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const OUTPUT_DIR = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 
 const AVG_BUDGET_PER_CUBE = 2_500_000;
-const BASE_BUDGET = 1_500_000;
-const EARLY_STOP_LEN = 17;
-const SHIFT1_BUDGET = 1_500_000;
-const DEEP_BASE_BUDGET = 2_000_000;
+const PASS1_BUDGET = 1_500_000;
+const S1_CAP = 1_200_000;
+const D13_CAP = 3_500_000;
+const DEEP_CAP = 2_500_000;
 const TARGET_LEN = 14;
 
 initTables();
@@ -1290,7 +1339,7 @@ for (const id of ids) {
   const facelets = readFileSync(join(INPUT_DIR, id, 'cube.txt'), 'utf8').trim();
   const cube = parseFacelets(facelets);
   if (isSolvedCubie(cube)) {
-    jobs.push({ id, baseConjs: [], baseViews: [], bestMoves: [], bestLen: 0, nodesUsed: 0, baseNextD1: 99, stage: 99 });
+    jobs.push({ id, baseConjs: [], baseViews: [], bestMoves: [], bestLen: 0, nodesUsed: 0, baseNextD1: 99, baseNextVi: 0 });
     continue;
   }
   const invCube = invertCubie(cube);
@@ -1306,7 +1355,8 @@ for (const id of ids) {
   }
   gBestMoves = null;
   gBestLen = 30;
-  const used = runViewSet(baseViews, BASE_BUDGET, EARLY_STOP_LEN, 0);
+  // Pass 1: complete Phase 1 depth <= 12 cleanly on all 6 base views
+  const used = runViewSet(baseViews, PASS1_BUDGET, 16, 0, 12, 0);
   totalUsed += used;
   jobs.push({
     id,
@@ -1315,61 +1365,83 @@ for (const id of ids) {
     bestMoves: gBestMoves ?? [],
     bestLen: gBestLen,
     nodesUsed: used,
-    baseNextD1: gLastCompletedD1 + 1,
-    stage: 0,
+    baseNextD1: gNextD1,
+    baseNextVi: gNextVi,
   });
 }
 
-// Pass 2: Deterministically allocate remaining budget to longest-solution cubes
-while (totalUsed < totalBudget) {
-  let pick = -1;
-  for (let i = 0; i < jobs.length; i++) {
-    const j = jobs[i];
-    if (j.stage >= 2 || j.bestLen <= TARGET_LEN) continue;
-    if (
-      pick === -1 ||
-      j.bestLen > jobs[pick].bestLen ||
-      (j.bestLen === jobs[pick].bestLen && j.stage < jobs[pick].stage) ||
-      (j.bestLen === jobs[pick].bestLen && j.stage === jobs[pick].stage && j.nodesUsed < jobs[pick].nodesUsed)
-    ) {
-      pick = i;
-    }
-  }
-  if (pick === -1) break;
-  const job = jobs[pick];
-  const rem = totalBudget - totalUsed;
-  gBestMoves = job.bestMoves;
-  gBestLen = job.bestLen;
+// Pass 2: Fair per-stage budget reallocation (19-move cubes first, then 18, then 17, then deeper)
+const stages: Array<['s1' | 'd13' | 'deep', number, number]> = [
+  ['s1', 19, 17],
+  ['d13', 19, 17],
+  ['s1', 18, 17],
+  ['d13', 18, 17],
+  ['s1', 17, 16],
+  ['d13', 17, 16],
+  ['deep', 16, TARGET_LEN],
+];
 
-  if (job.stage === 0) {
-    // 48 1-move shifted views (m * conj for 8 non-G1 moves m per base view)
-    const shiftedViews: ViewState[] = [];
-    for (let b = 0; b < 6; b++) {
-      const axis = b >> 1;
-      const isInv = (b & 1) === 1;
-      const conj = job.baseConjs[b];
-      for (let mi = 0; mi < NON_G1_MOVES.length; mi++) {
-        const m = NON_G1_MOVES[mi];
-        shiftedViews.push(makeView(multiplyCubie(MOVE_CUBIES[m], conj), axis, isInv, m));
+const doneStage = jobs.map(() => ({ s1: false, d13: false, deep: false }));
+
+for (const [kind, minLen, stopLen] of stages) {
+  while (totalUsed < totalBudget) {
+    let pick = -1;
+    let eligCount = 0;
+    for (let i = 0; i < jobs.length; i++) {
+      const j = jobs[i];
+      if (j.bestLen < minLen || doneStage[i][kind]) continue;
+      if (kind === 'd13' && j.baseNextD1 > 13) {
+        doneStage[i].d13 = true;
+        continue;
+      }
+      eligCount++;
+      if (
+        pick === -1 ||
+        j.bestLen > jobs[pick].bestLen ||
+        (j.bestLen === jobs[pick].bestLen && j.nodesUsed < jobs[pick].nodesUsed)
+      ) {
+        pick = i;
       }
     }
-    const b = rem < SHIFT1_BUDGET ? rem : SHIFT1_BUDGET;
-    const used = runViewSet(shiftedViews, b, TARGET_LEN, 0);
-    totalUsed += used;
-    job.nodesUsed += used;
+    if (pick === -1) break;
+    doneStage[pick][kind] = true;
+    const job = jobs[pick];
+    const rem = totalBudget - totalUsed;
+    const cap = kind === 's1' ? S1_CAP : kind === 'd13' ? D13_CAP : DEEP_CAP;
+    const fair = Math.ceil(rem / eligCount);
+    const budget = rem < (cap < fair ? cap : fair) ? rem : cap < fair ? cap : fair;
+    gBestMoves = job.bestMoves;
+    gBestLen = job.bestLen;
+
+    if (kind === 's1') {
+      const shiftedViews: ViewState[] = [];
+      for (let b = 0; b < 6; b++) {
+        const axis = b >> 1;
+        const isInv = (b & 1) === 1;
+        const conj = job.baseConjs[b];
+        for (let mi = 0; mi < NON_G1_MOVES.length; mi++) {
+          const m = NON_G1_MOVES[mi];
+          shiftedViews.push(makeView(multiplyCubie(MOVE_CUBIES[m], conj), axis, isInv, m));
+        }
+      }
+      const used = runViewSet(shiftedViews, budget, stopLen, 0, 12, 0);
+      totalUsed += used;
+      job.nodesUsed += used;
+    } else if (kind === 'd13') {
+      const used = runViewSet(job.baseViews, budget, stopLen, job.baseNextD1, 13, job.baseNextVi);
+      job.baseNextD1 = gNextD1;
+      job.baseNextVi = gNextVi;
+      totalUsed += used;
+      job.nodesUsed += used;
+    } else {
+      const used = runViewSet(job.baseViews, budget, stopLen, job.baseNextD1, 20, job.baseNextVi);
+      job.baseNextD1 = gNextD1;
+      job.baseNextVi = gNextVi;
+      totalUsed += used;
+      job.nodesUsed += used;
+    }
     job.bestMoves = gBestMoves ?? job.bestMoves;
     job.bestLen = gBestLen;
-    job.stage = 1;
-  } else {
-    // Deeper base views continuing from next uncompleted Phase 1 depth
-    const b = rem < DEEP_BASE_BUDGET ? rem : DEEP_BASE_BUDGET;
-    const used = runViewSet(job.baseViews, b, TARGET_LEN, job.baseNextD1);
-    job.baseNextD1 = gLastCompletedD1 + 1;
-    totalUsed += used;
-    job.nodesUsed += used;
-    job.bestMoves = gBestMoves ?? job.bestMoves;
-    job.bestLen = gBestLen;
-    job.stage = 2;
   }
 }
 
